@@ -4,8 +4,12 @@ namespace wmd\craftcorvuspay\services;
 
 use Craft;
 use craft\commerce\elements\Order;
+use craft\commerce\Plugin as Commerce;
 use craft\helpers\App;
 use wmd\craftcorvuspay\CorvusPay;
+use wmd\craftcorvuspay\gateways\CorvusGateway;
+use wmd\craftcorvuspay\helpers\Settlement;
+use wmd\craftcorvuspay\helpers\Signature;
 use yii\base\Component;
 
 /**
@@ -47,18 +51,20 @@ class CorvusService extends Component
     }
 
     /**
-     * Signature for the hosted-checkout POST and for the post-back: keys sorted,
+     * Signature for the hosted-checkout POST and for the post-backs: keys sorted,
      * concatenated as key+value, HMAC-SHA256 with the store secret.
      */
     public function calculateSignature(array $params): string
     {
-        ksort($params);
-        $data = '';
-        foreach ($params as $key => $value) {
-            $data .= $key . $value;
-        }
+        return Signature::calculate($params, $this->secretKey);
+    }
 
-        return hash_hmac('sha256', $data, $this->secretKey);
+    /**
+     * Whether a post-back (success or cancel) carries a valid signature.
+     */
+    public function verifySignature(array $params): bool
+    {
+        return Signature::verify($params, $this->secretKey);
     }
 
     /**
@@ -92,6 +98,66 @@ class CorvusService extends Component
             'timestamp' => $timestamp,
             'version' => self::API_VERSION,
         ]);
+    }
+
+    /**
+     * Whether a CorvusPay success is already recorded on the order, read from
+     * the database rather than the order's cached transactions.
+     */
+    public function isSettled(int $orderId): bool
+    {
+        return Settlement::isSettled(Commerce::getInstance()->getTransactions()->getAllTransactionsByOrderId($orderId), $this->gatewayIds());
+    }
+
+    /**
+     * Close the purchase Commerce opened before the redirect with a child
+     * transaction carrying CorvusPay's answer. The child takes its gateway and
+     * currency from that purchase; its amount is the charged one. Callers hold
+     * the order's settle lock ({@see Settlement::withLock()}).
+     *
+     * @return bool false when the order has no CorvusPay purchase to close
+     */
+    public function record(Order $order, array $response, string $status, ?float $charged = null): bool
+    {
+        $purchase = Settlement::purchase($order->getTransactions(), $this->gatewayIds(), $charged);
+
+        if (!$purchase) {
+            Craft::error("CorvusPay answered for order {$order->id}, which has no CorvusPay payment waiting. Nothing was recorded; check the order number in the CorvusPay portal.", __METHOD__);
+            return false;
+        }
+
+        $transactions = Commerce::getInstance()->getTransactions();
+        $transaction = $transactions->createTransaction($order, $purchase);
+        $transaction->status = $status;
+        $transaction->response = $response;
+        $transaction->reference = (string)($response['approval_code'] ?? $purchase->reference ?? '');
+        $transaction->message = (string)($response['status'] ?? $status);
+
+        if ($charged !== null && abs($charged - (float)$purchase->paymentAmount) > 0.005) {
+            Craft::warning("CorvusPay charged {$charged} for order {$order->id}, the checkout was opened for {$purchase->paymentAmount}. The charged amount is recorded.", __METHOD__);
+            $transaction->paymentAmount = $charged;
+            $transaction->amount = round($charged / ((float)$purchase->paymentRate ?: 1), 2);
+        }
+
+        $transactions->saveTransaction($transaction);
+        $order->updateOrderPaidInformation();
+
+        return true;
+    }
+
+    /**
+     * @return int[]
+     */
+    private function gatewayIds(): array
+    {
+        $ids = [];
+        foreach (Commerce::getInstance()->getGateways()->getAllGateways() as $gateway) {
+            if ($gateway instanceof CorvusGateway) {
+                $ids[] = (int)$gateway->id;
+            }
+        }
+
+        return $ids;
     }
 
     /**

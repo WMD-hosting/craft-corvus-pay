@@ -9,9 +9,13 @@ use craft\commerce\models\payments\BasePaymentForm;
 use craft\commerce\models\payments\OffsitePaymentForm;
 use craft\commerce\models\PaymentSource;
 use craft\commerce\models\Transaction;
+use craft\commerce\Plugin as Commerce;
+use craft\commerce\records\Transaction as TransactionRecord;
 use craft\web\Response as WebResponse;
 use craft\web\View;
 use wmd\craftcorvuspay\CorvusPay;
+use wmd\craftcorvuspay\helpers\Settlement;
+use wmd\craftcorvuspay\helpers\Status;
 use wmd\craftcorvuspay\responses\CheckoutResponse;
 use wmd\craftcorvuspay\responses\RefundResponse;
 use yii\base\NotSupportedException;
@@ -48,9 +52,35 @@ class CorvusGateway extends BaseGateway
         return new CheckoutResponse($transaction);
     }
 
+    /**
+     * The post-back controller normally records the payment. When it has not,
+     * the status API decides, and an authorized payment is recorded through
+     * the same locked path. Commerce saves this response as a child
+     * transaction, so a recorded payment gets "processing" (a second success
+     * would count it twice) and anything else a failure.
+     */
     public function completePurchase(Transaction $transaction): RequestResponseInterface
     {
-        return new CheckoutResponse($transaction, CheckoutResponse::STATUS_SUCCESSFUL);
+        $service = CorvusPay::getInstance()->corvusService;
+        $orderId = (int)$transaction->orderId;
+
+        $paid = Settlement::withLock(Craft::$app->getMutex(), $orderId, function() use ($service, $orderId): bool {
+            if ($service->isSettled($orderId)) {
+                return true;
+            }
+
+            $order = Commerce::getInstance()->getOrders()->getOrderById($orderId);
+            $status = $order ? $service->checkTransactionStatus($order) : [];
+            if (!$order || !Status::isAuthorized($status)) {
+                return false;
+            }
+
+            return $service->record($order, $status, TransactionRecord::STATUS_SUCCESS, Status::chargedAmount($status));
+        });
+
+        return $paid
+            ? new CheckoutResponse($transaction, CheckoutResponse::STATUS_PROCESSING, 'The payment is recorded on the order.')
+            : new CheckoutResponse($transaction, CheckoutResponse::STATUS_FAILED, 'CorvusPay has not confirmed this payment.');
     }
 
     public function authorize(Transaction $transaction, BasePaymentForm $form): RequestResponseInterface

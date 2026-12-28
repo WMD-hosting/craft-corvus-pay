@@ -2,12 +2,10 @@
 
 namespace wmd\craftcorvuspay\responses;
 
-
 use craft\commerce\base\RequestResponseInterface;
 
 class RefundResponse implements RequestResponseInterface
 {
-
     protected $data;
 
     /**
@@ -31,14 +29,14 @@ class RefundResponse implements RequestResponseInterface
         if (isset($data['status'])
             and isset($data['response-message'])
             and $data['status'] == 'partially_refunded'
-            and $data['response-message'] == 'approved'){
+            and $data['response-message'] == 'approved') {
             return true;
-        }else if(isset($data['status'])
+        } elseif (isset($data['status'])
             and isset($data['response-message'])
             and $data['status'] == 'voided'
             and $data['response-message'] == 'approved') {
             return true;
-        }else{
+        } else {
             return false;
         }
     }

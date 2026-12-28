@@ -28,7 +28,7 @@ Then **Commerce → System Settings → Gateways → New gateway**, type
 | Store ID, Secret key | from the CorvusPay merchant portal; environment variables are supported |
 | Checkout URL | `https://wallet.test.corvuspay.com/` while testing, `https://wallet.corvuspay.com/` in production |
 | Merchant API URL | `https://testcps.corvus.hr/` while testing, `https://cps.corvus.hr/` in production |
-| Certificate file, private key file, key password | the client certificate CorvusPay issued for the store; needed for status checks and refunds; keep the files outside the web root (`@root/certs/…`) |
+| Certificate file, private key file, key password | the client certificate CorvusPay issued for the store; needed for refunds and for checking a payment's status and amount; keep the files outside the web root (`@root/certs/…`) |
 | Installments mode | none, fixed (`number_of_installments`), flexible (`payment_all`), tiered by order amount, or dynamic per card brand (`payment_all_dynamic` + `payment_<brand>`) |
 | Logo | shown next to the payment method, `craft.corvus.logo` in templates |
 | Fallback success / cancel URL | used when the order carries no return or cancel URL |
@@ -48,10 +48,11 @@ Cancel URL:  https://example.com/actions/corvus-pay/payment/cancel
    (amount, currency, order number, installments, cardholder data truncated to
    the manual's limits) and posts it to the hosted checkout. If the site sets
    Commerce's `gatewayPostRedirectTemplate`, that template renders the form.
-2. CorvusPay posts the result to the success or cancel URL. The plugin verifies
-   the HMAC-SHA256 signature, reads the transaction status back from the
-   merchant API over the client certificate, records a purchase transaction on
-   the order and redirects to the order's return or cancel URL.
+2. CorvusPay posts the result to the success or cancel URL, both signed. The
+   plugin verifies the HMAC-SHA256 signature (an unsigned post gets a 400),
+   reads the transaction's status and amount back from the merchant API over the
+   client certificate, records a purchase transaction with that amount on the
+   order and redirects to the order's return or cancel URL.
 3. Refunds from the order's Transactions tab: a full refund voids the
    transaction, a partial refund lowers the captured amount.
 

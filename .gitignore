@@ -7,3 +7,6 @@
 /vendor
 *.pem
 *.p12
+/.phpunit.cache
+/.phpunit.result.cache
+/composer.lock

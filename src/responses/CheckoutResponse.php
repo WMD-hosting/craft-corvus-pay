@@ -5,7 +5,6 @@ namespace wmd\craftcorvuspay\responses;
 use Craft;
 use craft\commerce\base\RequestResponseInterface;
 use craft\commerce\models\Transaction;
-use craft\commerce\Plugin as Commerce;
 use craft\helpers\App;
 use craft\helpers\Html;
 use wmd\craftcorvuspay\CorvusPay;
@@ -13,13 +12,15 @@ use wmd\craftcorvuspay\models\Settings;
 
 /**
  * Response for the offsite flow. On purchase it is a POST redirect to the
- * CorvusPay hosted checkout carrying the signed parameters; on completion it
- * reports success (the post-back controller has already verified everything).
+ * CorvusPay hosted checkout carrying the signed parameters; on completion
+ * processing when the payment is recorded on the order, failed otherwise.
  */
 class CheckoutResponse implements RequestResponseInterface
 {
     public const STATUS_REDIRECT = 'redirect';
     public const STATUS_SUCCESSFUL = 'successful';
+    public const STATUS_PROCESSING = 'processing';
+    public const STATUS_FAILED = 'failed';
 
     /** Field length limits from the CorvusPay integration manual. */
     private const LIMITS = [
@@ -34,7 +35,7 @@ class CheckoutResponse implements RequestResponseInterface
 
     private ?array $params = null;
 
-    public function __construct(private Transaction $transaction, private string $status = self::STATUS_REDIRECT)
+    public function __construct(private Transaction $transaction, private string $status = self::STATUS_REDIRECT, private string $message = '')
     {
     }
 
@@ -50,7 +51,7 @@ class CheckoutResponse implements RequestResponseInterface
 
     public function isProcessing(): bool
     {
-        return false;
+        return $this->status === self::STATUS_PROCESSING;
     }
 
     public function isRedirect(): bool
@@ -87,7 +88,7 @@ class CheckoutResponse implements RequestResponseInterface
 
     public function getMessage(): string
     {
-        return '';
+        return $this->message;
     }
 
     /**

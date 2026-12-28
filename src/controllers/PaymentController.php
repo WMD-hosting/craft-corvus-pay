@@ -10,7 +10,10 @@ use craft\helpers\App;
 use craft\helpers\UrlHelper;
 use craft\web\Controller;
 use wmd\craftcorvuspay\CorvusPay;
+use wmd\craftcorvuspay\helpers\Settlement;
+use wmd\craftcorvuspay\helpers\Status;
 use yii\web\BadRequestHttpException;
+use yii\web\HttpException;
 use yii\web\NotFoundHttpException;
 use yii\web\Response;
 
@@ -28,52 +31,97 @@ class PaymentController extends Controller
     /**
      * CorvusPay posts the signed result here. The signature is verified, then
      * the transaction status is read back from the merchant API before the
-     * order is marked paid.
+     * order is marked paid. A repeated post for an order that is already
+     * settled records nothing and goes to the return URL.
      */
     public function actionSuccess(): Response
     {
         $this->requirePostRequest();
 
-        $params = Craft::$app->getRequest()->getBodyParams();
-        $signature = (string)($params['signature'] ?? '');
-        unset($params['signature']);
-
+        $params = $this->signedParams();
+        $order = $this->order($params);
         $service = CorvusPay::getInstance()->corvusService;
 
-        if ($signature === '' || !hash_equals($service->calculateSignature($params), $signature)) {
-            throw new BadRequestHttpException('CorvusPay signature does not match.');
+        $paid = Settlement::withLock(Craft::$app->getMutex(), (int)$order->id, function() use ($order, $params, $service): bool {
+            if ($service->isSettled((int)$order->id)) {
+                return true;
+            }
+
+            $status = $service->checkTransactionStatus($order);
+            $paid = Status::isPaid($status, $params);
+
+            $fresh = Commerce::getInstance()->getOrders()->getOrderById((int)$order->id) ?? $order;
+            $recorded = $service->record($fresh, array_merge($params, $status), $paid ? TransactionRecord::STATUS_SUCCESS : TransactionRecord::STATUS_FAILED, Status::chargedAmount($status));
+
+            return $paid && $recorded;
+        });
+
+        if ($paid === null) {
+            return $this->afterLockTimeout($order);
         }
 
-        $order = $this->order($params);
-        $status = $service->checkTransactionStatus($order);
-        $params = array_merge($params, $status);
-
-        $authorized = isset($status['status']) && strtolower((string)$status['status']) === 'authorized';
-        $approved = !empty($params['approval_code']);
-
-        if (!$authorized && !$approved) {
-            $this->record($order, $params, TransactionRecord::STATUS_FAILED);
-
-            return $this->redirect($this->cancelUrl($order));
-        }
-
-        $this->record($order, $params, TransactionRecord::STATUS_SUCCESS);
-
-        return $this->redirect($this->returnUrl($order));
+        return $this->redirect($paid ? $this->returnUrl($order) : $this->cancelUrl($order));
     }
 
     /**
-     * The customer abandoned or CorvusPay declined the payment.
+     * The customer abandoned or CorvusPay declined the payment. CorvusPay signs
+     * this post like the success one; an unsigned one is refused, so nobody
+     * can write failed transactions onto other people's orders.
      */
     public function actionCancel(): Response
     {
         $this->requirePostRequest();
 
-        $params = Craft::$app->getRequest()->getBodyParams();
+        $params = $this->signedParams();
         $order = $this->order($params);
-        $this->record($order, $params, TransactionRecord::STATUS_FAILED);
+        $service = CorvusPay::getInstance()->corvusService;
 
-        return $this->redirect($this->cancelUrl($order));
+        // A cancel post after the payment went through must not send a paying
+        // customer to the cancel page.
+        $settled = Settlement::withLock(Craft::$app->getMutex(), (int)$order->id, function() use ($order, $params, $service): bool {
+            if ($service->isSettled((int)$order->id)) {
+                return true;
+            }
+            $service->record($order, $params, TransactionRecord::STATUS_FAILED);
+            return false;
+        });
+
+        if ($settled === null) {
+            return $this->afterLockTimeout($order);
+        }
+
+        return $this->redirect($settled ? $this->returnUrl($order) : $this->cancelUrl($order));
+    }
+
+    /**
+     * Another request for this order held the lock for the whole timeout. By
+     * then it has usually settled the order; if not, ask for a retry rather
+     * than guess.
+     */
+    private function afterLockTimeout(Order $order): Response
+    {
+        if (CorvusPay::getInstance()->corvusService->isSettled((int)$order->id)) {
+            return $this->redirect($this->returnUrl($order));
+        }
+
+        Craft::warning("CorvusPay post-back for order {$order->id} timed out waiting for another one.", __METHOD__);
+        throw new HttpException(503, 'The payment for this order is still being processed. Please reload the page.');
+    }
+
+    /**
+     * The posted parameters without the signature, once the signature checks out.
+     */
+    private function signedParams(): array
+    {
+        $params = Craft::$app->getRequest()->getBodyParams();
+
+        if (!CorvusPay::getInstance()->corvusService->verifySignature($params)) {
+            throw new BadRequestHttpException('CorvusPay signature does not match.');
+        }
+
+        unset($params['signature']);
+
+        return $params;
     }
 
     private function order(array $params): Order
@@ -86,33 +134,6 @@ class PaymentController extends Controller
         }
 
         return $order;
-    }
-
-    /**
-     * Close the pending purchase transaction Commerce opened before the
-     * redirect with a child transaction carrying CorvusPay's answer.
-     */
-    private function record(Order $order, array $response, string $status): void
-    {
-        $transactions = Commerce::getInstance()->getTransactions();
-        $parent = $order->getLastTransaction();
-
-        $transaction = $transactions->createTransaction($order, $parent);
-        $transaction->type = TransactionRecord::TYPE_PURCHASE;
-        $transaction->status = $status;
-        $transaction->response = $response;
-        $transaction->reference = (string)($response['approval_code'] ?? $parent?->reference ?? '');
-        $transaction->message = (string)($response['status'] ?? $status);
-
-        if ($parent) {
-            $transaction->amount = $parent->amount;
-            $transaction->paymentAmount = $parent->paymentAmount;
-            $transaction->currency = $parent->currency;
-            $transaction->paymentCurrency = $parent->paymentCurrency;
-        }
-
-        $transactions->saveTransaction($transaction);
-        $order->updateOrderPaidInformation();
     }
 
     private function returnUrl(Order $order): string
